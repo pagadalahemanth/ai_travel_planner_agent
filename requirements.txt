@@ -1,0 +1,7 @@
+streamlit 
+agno>=2.2.10
+# openai
+cohere
+ollama
+google-search-results
+icalendar
