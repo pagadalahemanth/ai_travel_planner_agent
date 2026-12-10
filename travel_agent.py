@@ -21,7 +21,7 @@ import streamlit as st
 COHERE_RPM_LIMIT = 20                 # Cohere Trial: 20 requests / minute
 COHERE_MONTHLY_LIMIT = 1000           # Cohere Trial: 1,000 calls / month
 ESTIMATED_RESEARCH_CALLS = 4          # ~3-4 Researcher tool-calling turns
-ESTIMATED_PLANNER_CALLS = 1           # 1 Planner call
+ESTIMATED_PLANNER_CALLS = 1           # 1 Planner / Concierge call
 ESTIMATED_SEARCHES_PER_TRIP = 3       # Researcher runs 3 searches on a fresh destination
 SESSION_MAX_TRIPS = 3                 # Per-visitor cap on shared keys (cache hits are free!)
 SESSION_MAX_FOLLOWUPS = 8             # Per-visitor follow-up cap on shared keys (0 searches)
@@ -45,6 +45,12 @@ MOTIVE_OPTIONS = [
 ]
 PACE_OPTIONS = ["Slow", "Balanced", "Packed"]
 BUDGET_OPTIONS = ["Budget", "Mid-Range", "Treat Yourself"]
+
+DEFAULT_FOLLOWUP_OPTIONS = [
+    "Cut the per-person budget",
+    "Swap a touristy stop for a local spot",
+    "Make the schedule more relaxed",
+]
 
 
 def normalize_text(value: str) -> str:
@@ -140,7 +146,7 @@ class ServerTripCache:
     def __init__(self, max_research: int = 100, max_plans: int = 200) -> None:
         self._lock = threading.Lock()
         self._research: dict[str, tuple[float, str]] = {}
-        self._plans: dict[tuple, tuple[float, str]] = {}
+        self._plans: dict[tuple, tuple[float, dict]] = {}
         self._max_research = max_research
         self._max_plans = max_plans
 
@@ -162,23 +168,23 @@ class ServerTripCache:
                 self._research.pop(oldest_key, None)
             self._research[dest_key] = (time.time(), content)
 
-    def get_plan(self, plan_key: tuple) -> Optional[str]:
+    def get_plan(self, plan_key: tuple) -> Optional[dict]:
         with self._lock:
             entry = self._plans.get(plan_key)
             if not entry:
                 return None
-            saved_at, content = entry
+            saved_at, payload = entry
             if time.time() - saved_at > PLAN_CACHE_TTL_SEC:
                 self._plans.pop(plan_key, None)
                 return None
-            return content
+            return payload
 
-    def set_plan(self, plan_key: tuple, content: str) -> None:
+    def set_plan(self, plan_key: tuple, payload: dict) -> None:
         with self._lock:
             if len(self._plans) >= self._max_plans:
                 oldest_key = min(self._plans, key=lambda k: self._plans[k][0])
                 self._plans.pop(oldest_key, None)
-            self._plans[plan_key] = (time.time(), content)
+            self._plans[plan_key] = (time.time(), payload)
 
     def stats(self) -> tuple[int, int]:
         with self._lock:
@@ -239,6 +245,61 @@ def show_friendly_api_error(error_text: str) -> None:
         st.error(f"Something went wrong: {error_text}")
 
 
+def extract_ai_followup(text: str) -> tuple[str, str, list[str]]:
+    """Extract optional <FOLLOWUP_QUESTION> and <FOLLOWUP_OPTIONS> tags from a model response."""
+    q_match = re.search(
+        r"<FOLLOWUP_QUESTION>(.*?)</FOLLOWUP_QUESTION>",
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    opt_match = re.search(
+        r"<FOLLOWUP_OPTIONS>(.*?)</FOLLOWUP_OPTIONS>",
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+
+    clean_text = re.sub(
+        r"<FOLLOWUP_QUESTION>.*?</FOLLOWUP_QUESTION>",
+        "",
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    clean_text = re.sub(
+        r"<FOLLOWUP_OPTIONS>.*?</FOLLOWUP_OPTIONS>",
+        "",
+        clean_text,
+        flags=re.DOTALL | re.IGNORECASE,
+    ).strip()
+
+    question = q_match.group(1).strip() if q_match else ""
+    options: list[str] = []
+    if opt_match:
+        for line in opt_match.group(1).splitlines():
+            cleaned = re.sub(r"^[\-\*\d\.\)\s]+", "", line).strip()
+            if cleaned:
+                options.append(cleaned)
+    return clean_text, question, options[:3]
+
+
+def parse_concierge_reply(raw_reply: str) -> tuple[str, Optional[str], str, list[str]]:
+    """Split conversational reply, optional <UPDATED_ITINERARY>, and optional next follow-up prompt."""
+    without_q, next_q, next_opts = extract_ai_followup(raw_reply)
+
+    match = re.search(
+        r"<UPDATED_ITINERARY>(.*?)</UPDATED_ITINERARY>",
+        without_q,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if not match:
+        return without_q.strip(), None, next_q, next_opts
+
+    updated_plan = match.group(1).strip()
+    chat_note = (without_q[: match.start()] + without_q[match.end() :]).strip()
+    if not chat_note:
+        chat_note = "Done — I've updated your itinerary above, and your calendar download is synced."
+    return chat_note, updated_plan, next_q, next_opts
+
+
 def generate_ics_content(plan_text: str, destination: str = "Travel", start_date: Optional[datetime] = None) -> bytes:
     """Generate an ICS calendar file from a day-by-day itinerary."""
     cal = Calendar()
@@ -249,7 +310,7 @@ def generate_ics_content(plan_text: str, destination: str = "Travel", start_date
         start_date = datetime.today()
 
     day_pattern = re.compile(
-        r"(?:^|\n)[#*\s]*Day\s+(\d+)[:\s\-–—\*]+(.*?)(?=(?:\n[#*\s]*Day\s+\d+[:\s\-–—\*])|$)",
+        r"(?:^|\n)[#*\s]*Day\s+(\d+)[:\s\-–—\*]+(.*?)(?=(?:\n###\s+)|(?:\n[#*\s]*Day\s+\d+[:\s\-–—\*])|$)",
         re.DOTALL | re.IGNORECASE,
     )
     days = day_pattern.findall(plan_text)
@@ -278,40 +339,26 @@ def generate_ics_content(plan_text: str, destination: str = "Travel", start_date
     return cal.to_ical()
 
 
-def parse_concierge_reply(raw_reply: str) -> tuple[str, Optional[str]]:
-    """Split conversational reply from an optional <UPDATED_ITINERARY> block."""
-    match = re.search(
-        r"<UPDATED_ITINERARY>(.*?)</UPDATED_ITINERARY>",
-        raw_reply,
-        flags=re.DOTALL | re.IGNORECASE,
-    )
-    if not match:
-        return raw_reply.strip(), None
-    updated_plan = match.group(1).strip()
-    chat_note = (raw_reply[: match.start()] + raw_reply[match.end() :]).strip()
-    if not chat_note:
-        chat_note = "Done — I've updated your itinerary above, and your calendar file is synced."
-    return chat_note, updated_plan
-
-
 def build_agents(cohere_api_key: str, serp_api_key: str) -> tuple[Agent, Agent, Agent]:
     model = Cohere(id="command-a-03-2025", api_key=cohere_api_key)
 
     researcher = Agent(
         name="Researcher",
-        role="Researches real places, neighborhoods, food, photo spots, and stays for a destination",
+        role="Disambiguates the exact real-world destination and researches verified local places, food, and stays",
         model=model,
         description=dedent(
             """\
-            You are a sharp travel researcher. Given a destination, run 3 targeted Google searches
-            to gather genuine local highlights, walkable neighborhoods, food spots, hidden gems,
-            and stays across budgets.
+            You are a sharp travel researcher. Before searching, you ALWAYS lock onto one exact
+            real-world City, State/Region, Country using the destination name and any user clues
+            (such as spelling variants or local context like 'cricket' -> India).
             """
         ),
         instructions=[
-            "Generate 3 focused search terms covering: (1) top neighborhoods & highlights, (2) local food & hidden gems, (3) practical stays & best timing.",
-            "Call `search_google` for each term.",
-            "Return a concise, well-organized factual summary (max ~450 words) of the 10–12 best real places and neighborhoods found. No fluff.",
+            "FIRST, resolve the exact real-world `City, State/Region, Country` (e.g., 'Hasan' + 'cricket' -> 'Hassan, Karnataka, India'). Never search an ambiguous single word on its own.",
+            "Include that full `City, State, Country` in ALL 3 Google search queries: (1) top areas & sights, (2) beloved local food & group-friendly eateries, (3) stays & rough local prices.",
+            "Call `search_google` for each of the 3 queries.",
+            "CRITICAL GEO CHECK: Discard every search result belonging to any other city or country. Never mix two cities.",
+            "Start your output with `Resolved Location: <City, State/Region, Country>` followed by a concise factual brief (max ~450 words) of real spots, neighborhoods, food, stays, and typical local costs.",
         ],
         tools=[SerpApiTools(api_key=serp_api_key)],
         add_datetime_to_context=True,
@@ -319,43 +366,46 @@ def build_agents(cohere_api_key: str, serp_api_key: str) -> tuple[Agent, Agent, 
 
     planner = Agent(
         name="Planner",
-        role="Creates observant, vibe-matched, neighborhood-clustered itineraries",
+        role="Creates observant, human-read, group-aware itineraries with per-person budget splits and one smart follow-up question",
         model=model,
         description=dedent(
             """\
-            You are an observant, effortlessly charming travel planner—warm, perceptive, and witty,
-            never cheesy or pushy. You read between the lines of what a traveler actually wants
-            and build practical, anti-generic plans.
+            You are an observant, witty, disarmingly sharp travel planner—like a perceptive friend
+            who catches what people didn't explicitly say, never uses travel-brochure clichés,
+            and builds realistic plans for real humans.
             """
         ),
         instructions=[
-            "Start with ONE short, sharp, friendly sentence 'reading' their trip based on their motive, pace, budget, and note (no roleplay clichés or mention of TV characters).",
-            "Group each day around 1–2 walkable neighborhoods so the traveler isn't zigzagging across town.",
-            "Format every day starting with `### Day 1: <Short Area Theme>`, `### Day 2: ...`, etc., with crisp Morning / Afternoon / Evening bullets.",
-            "Match the motive directly: 'Photos & Content' -> golden-hour angles, aesthetic cafés, crowd-free windows; 'Actually Unwind' -> unhurried mornings, scenic pauses, zero FOMO; 'Eat & Wander Local' -> markets, beloved local spots, backstreets; 'Hit the Icons' -> landmarks timed smartly to dodge crowds + one nearby detour.",
+            "BANNED CLICHÉS: Never use 'soak up', 'savor', 'hidden gem', 'best-kept secrets', 'culinary journey', 'vibrant', 'nestled', or 'tapestry'. Write like a sharp, grounded human.",
+            "GEOGRAPHIC INTEGRITY: Use ONLY places physically in or within practical day-trip distance of the `Resolved Location` in the research. Never include places from another city or country.",
+            "Start with a compact `**The Cold Read:**` (2 crisp bullets max) noticing real human details from their inputs—such as confirming an ambiguous place name, anticipating energy/hunger after a scheduled event, or how their group size shapes the day.",
+            "STRICT SCHEDULE LOGIC: If the Personal Note gives a fixed commitment (e.g., 'cricket match on Day 1 till 12'), explicitly put that in its real time slot (e.g., `Morning (until 12:00 PM): Your cricket match`) and start the trip activities AFTER it—never place post-noon plans under Morning.",
+            "Format each day starting with `### Day 1: <Short Area Theme>`, `### Day 2: ...`, clustering each day around 1–2 practical areas.",
+            "Tailor to their motive & group size (for 2+ friends, favor shareable food, good group seating, and shared transport).",
             "End every day with a 1-line `**Plan B (Rain / Crowds / Low Energy):**` swap.",
-            "Add a brief 2–3 line stay-area recommendation at the end matching their budget.",
-            "Stay grounded in the provided research. Never invent fake places. Keep the entire response crisp and scannable.",
+            "After the days, add `### Stay & Rough Split` with: (1) 1–2 real stay areas/options for their budget & group size, and (2) a crisp 3–4 bullet per-person cost estimate in the destination's local currency (Stay split across the group + Food/day + Local transport split = **Est. total per person**; if 1 person, show solo estimate).",
+            "Right below that, add a 1-line `**Honest Catch:**` giving one blunt, practical reality check (travel time, heat, crowds, or what to skip).",
+            "FINALLY, at the very end, ask ONE sharp, trip-specific follow-up question about an unspoken detail you noticed (e.g., squad vibe, vehicle/transport choice, morning vs. late-night crowd) wrapped strictly in:\n<FOLLOWUP_QUESTION>Your single short question here</FOLLOWUP_QUESTION>\n<FOLLOWUP_OPTIONS>\nOption 1 (3-6 words)\nOption 2 (3-6 words)\nOption 3 (3-6 words)\n</FOLLOWUP_OPTIONS>",
         ],
         add_datetime_to_context=True,
     )
 
     concierge = Agent(
         name="Concierge",
-        role="Answers follow-up questions and updates the itinerary using cached research without new web searches",
+        role="Answers follow-up questions and updates the itinerary + budget split using cached research without web searches",
         model=model,
         description=dedent(
             """\
-            You are the same sharp, warm, observant travel planner continuing the conversation.
-            You answer follow-up questions concisely or refine the existing itinerary in place.
+            You are the same sharp, observant travel planner continuing the conversation.
+            Zero clichés, realistic logistics, accurate group budget splits.
             """
         ),
         instructions=[
-            "Keep conversational replies crisp, perceptive, and helpful (3–6 lines unless updating the itinerary).",
-            "If the user only asks a question (timing, budget, walkability, photo tips, packing, food), answer directly without rewriting the whole itinerary.",
-            "If the user asks to change, swap, shorten, slow down, or adjust the itinerary, write a 1–2 line friendly note first, then provide the FULL updated day-by-day itinerary wrapped strictly inside <UPDATED_ITINERARY> and </UPDATED_ITINERARY> tags.",
-            "Keep `### Day N:` headings and `**Plan B:**` lines intact whenever you output <UPDATED_ITINERARY>.",
-            "Never invent places outside what you know from the trip research and reliable general geography.",
+            "Keep conversational replies crisp and human (2–5 lines). Never use brochure clichés.",
+            "If the user only asks a question (walkability, weather, timing, costs), answer directly without rewriting the itinerary.",
+            "If the user answers your follow-up question OR asks to change/swap/adjust the plan or budget split, write a 1–2 line perceptive note first, then output the FULL updated itinerary (including `**The Cold Read:**`, `### Day N:` headings, `**Plan B:**`, `### Stay & Rough Split`, and `**Honest Catch:**`) wrapped strictly inside <UPDATED_ITINERARY> and </UPDATED_ITINERARY> tags.",
+            "Never introduce places from another city or country.",
+            "Optionally, if there is one more high-value detail worth tuning, include a fresh <FOLLOWUP_QUESTION> and <FOLLOWUP_OPTIONS> (3 short options) at the very end; otherwise omit those tags.",
         ],
         add_datetime_to_context=True,
     )
@@ -363,11 +413,93 @@ def build_agents(cohere_api_key: str, serp_api_key: str) -> tuple[Agent, Agent, 
     return researcher, planner, concierge
 
 
+def run_followup(
+    active_trip: dict,
+    followup_prompt: str,
+    display_user_msg: str,
+    cohere_api_key: str,
+    serp_api_key: str,
+    using_own_keys: bool,
+    cohere_tracker: CohereUsageTracker,
+) -> None:
+    """Run a 0-search concierge turn and update active_trip in place."""
+    if not using_own_keys and st.session_state.session_followups_used >= SESSION_MAX_FOLLOWUPS:
+        st.warning(
+            f"You've reached the {SESSION_MAX_FOLLOWUPS} follow-up limit for this session. "
+            "Add your own API keys in the sidebar for unlimited tweaks."
+        )
+        return
+
+    allowed, limit_msg = (
+        (True, "") if using_own_keys else cohere_tracker.can_run(ESTIMATED_PLANNER_CALLS)
+    )
+    if not allowed:
+        st.warning(limit_msg)
+        return
+
+    _, _, concierge = build_agents(cohere_api_key, serp_api_key)
+    recent_history = active_trip["messages"][-4:]
+    history_text = "\n".join(
+        f"{m['role'].capitalize()}: {m['content']}" for m in recent_history
+    )
+    concierge_prompt = dedent(
+        f"""\
+        Trip Context:
+        - Destination: {active_trip['destination']} ({active_trip['num_days']} days, {active_trip['num_people']} people)
+        - Motive: {active_trip['motive']} | Pace: {active_trip['pace']} | Budget: {active_trip['budget']}
+        - Personal Note: {active_trip['note'] or "None"}
+
+        Current Itinerary:
+        {active_trip['itinerary']}
+
+        Cached Research Notes:
+        {active_trip['research_summary']}
+
+        Recent Chat:
+        {history_text or "None"}
+
+        User Follow-up:
+        {followup_prompt}
+        """
+    )
+    try:
+        with st.spinner("Tuning your plan..."):
+            reply_out: RunOutput = concierge.run(concierge_prompt, stream=False)
+
+        reply_err = get_run_error(reply_out)
+        if reply_err:
+            show_friendly_api_error(reply_err)
+            return
+
+        chat_note, updated_plan, next_q, next_opts = parse_concierge_reply(
+            str(reply_out.content or "")
+        )
+        active_trip["messages"].append({"role": "user", "content": display_user_msg})
+        active_trip["messages"].append({"role": "assistant", "content": chat_note})
+        if updated_plan:
+            active_trip["itinerary"] = updated_plan
+            active_trip["cache_badge"] = "✏️ Customized via follow-up (calendar & split synced)"
+        if next_q:
+            active_trip["ai_question"] = next_q
+            active_trip["ai_options"] = next_opts or DEFAULT_FOLLOWUP_OPTIONS
+        else:
+            active_trip["ai_question"] = ""
+            active_trip["ai_options"] = DEFAULT_FOLLOWUP_OPTIONS
+
+        if not using_own_keys:
+            st.session_state.session_followups_used += 1
+            cohere_tracker.record_calls(ESTIMATED_PLANNER_CALLS)
+        st.rerun()
+
+    except Exception as exc:
+        show_friendly_api_error(str(exc))
+
+
 # --- Page Config & Session State ---
 st.set_page_config(page_title="AI Travel Planner", page_icon="✈️", layout="centered")
 
 if "saved_trips" not in st.session_state:
-    st.session_state.saved_trips = {}       # trip_id -> dict
+    st.session_state.saved_trips = {}
 if "active_trip_id" not in st.session_state:
     st.session_state.active_trip_id = None
 if "session_trips_used" not in st.session_state:
@@ -387,7 +519,6 @@ trip_cache = get_trip_cache()
 with st.sidebar:
     st.header("✈️ Trip Console")
 
-    # Optional BYOK (collapsed when shared keys exist)
     with st.expander("🔑 Use your own API keys (optional)", expanded=not has_shared_keys):
         if has_shared_keys:
             st.caption("Shared demo keys are active. Add your own keys only if you want unlimited trips.")
@@ -400,7 +531,6 @@ with st.sidebar:
     cohere_api_key = user_cohere_key.strip() if using_own_keys else shared_cohere_key
     serp_api_key = user_serp_key.strip() if using_own_keys else shared_serp_key
 
-    # Compact session summary
     if using_own_keys:
         st.success("Using your own keys (no session cap).")
     elif has_shared_keys:
@@ -413,7 +543,6 @@ with st.sidebar:
             "_Cached trips & follow-ups use 0 web searches._"
         )
 
-    # Recent Trips Switcher (appears once user plans 2+ trips in this session)
     if len(st.session_state.saved_trips) >= 2:
         st.divider()
         st.subheader("Recent Trips")
@@ -434,7 +563,6 @@ with st.sidebar:
             st.session_state.active_trip_id = selected_id
             st.rerun()
 
-    # Live API Quotas (tucked cleanly in a collapsed expander)
     serp_quota: Optional[dict] = fetch_serpapi_quota(serp_api_key) if serp_api_key else None
     cohere_status = cohere_tracker.get_status()
     cached_dests, cached_plans = trip_cache.stats()
@@ -473,7 +601,7 @@ with st.sidebar:
             st.caption(f"**Server Cache:** {cached_dests} places · {cached_plans} plans saved")
 
 
-# --- Main App UI ---
+# --- Main App UI (Form kept open as requested) ---
 st.title("✈️ AI Travel Planner")
 st.caption("Tell me where you're headed—and what you're actually going for.")
 
@@ -481,12 +609,13 @@ if not (cohere_api_key and serp_api_key):
     st.info("Add your Cohere and SerpAPI keys in the sidebar (or configure Streamlit Secrets) to start planning.")
     st.stop()
 
-# Compact Vibe-First Intake
-row1_col1, row1_col2 = st.columns([3, 1])
+row1_col1, row1_col2, row1_col3 = st.columns([2.6, 1, 1])
 with row1_col1:
-    destination = st.text_input("Destination", placeholder="e.g., Kyoto, Goa, Lisbon")
+    destination = st.text_input("Destination", placeholder="e.g., Hassan, Karnataka or Goa")
 with row1_col2:
-    num_days = st.number_input("Days", min_value=1, max_value=30, value=5)
+    num_days = st.number_input("Days", min_value=1, max_value=30, value=3)
+with row1_col3:
+    num_people = st.number_input("People", min_value=1, max_value=20, value=4)
 
 row2_col1, row2_col2, row2_col3 = st.columns([2, 1, 1])
 with row2_col1:
@@ -506,12 +635,12 @@ plan_clicked = st.button("Plan My Trip", type="primary", use_container_width=Tru
 if plan_clicked:
     clean_dest = destination.strip()
     if not clean_dest:
-        st.warning("Give me at least a destination—I'm good, not psychic.")
+        st.warning("Give me at least a destination—I'm observant, not psychic.")
     else:
         dest_key = normalize_text(clean_dest)
         note_key = normalize_text(personal_note)
-        plan_key = (dest_key, int(num_days), motive, pace, budget, note_key)
-        trip_id = f"{dest_key}|{int(num_days)}|{motive}|{pace}|{budget}|{note_key}"
+        plan_key = (dest_key, int(num_days), int(num_people), motive, pace, budget, note_key)
+        trip_id = f"{dest_key}|{int(num_days)}|{int(num_people)}|{motive}|{pace}|{budget}|{note_key}"
 
         cached_plan = trip_cache.get_plan(plan_key)
         cached_research = trip_cache.get_research(dest_key)
@@ -521,22 +650,24 @@ if plan_clicked:
             if trip_id not in st.session_state.saved_trips:
                 st.session_state.saved_trips[trip_id] = {
                     "id": trip_id,
-                    "label": f"{clean_dest} ({num_days}d · {motive})",
+                    "label": f"{clean_dest} ({num_days}d · {num_people}p)",
                     "destination": clean_dest,
                     "num_days": int(num_days),
+                    "num_people": int(num_people),
                     "motive": motive,
                     "pace": pace,
                     "budget": budget,
                     "note": personal_note.strip(),
                     "research_summary": (cached_research or "")[:MAX_RESEARCH_CONTEXT_CHARS],
-                    "itinerary": cached_plan,
+                    "itinerary": cached_plan["itinerary"],
+                    "ai_question": cached_plan.get("ai_question", ""),
+                    "ai_options": cached_plan.get("ai_options", DEFAULT_FOLLOWUP_OPTIONS),
                     "messages": [],
                     "cache_badge": "⚡ Instant plan loaded from cache (0 searches · 0 AI calls used)",
                 }
             st.session_state.active_trip_id = trip_id
             st.rerun()
 
-        # Otherwise we need Planner (1 call) and possibly Researcher (~4 calls + 3 searches)
         needs_research = cached_research is None
         estimated_cohere_calls = (
             ESTIMATED_RESEARCH_CALLS + ESTIMATED_PLANNER_CALLS
@@ -547,7 +678,7 @@ if plan_clicked:
         if not using_own_keys and st.session_state.session_trips_used >= SESSION_MAX_TRIPS:
             st.error(
                 f"You've used all {SESSION_MAX_TRIPS} new trips for this session. "
-                "You can still chat with your current plan below, or add your own keys in the sidebar."
+                "You can still refine your current plan below, or add your own keys in the sidebar."
             )
         elif needs_research and serp_quota and "error" not in serp_quota and int(
             serp_quota.get("total_searches_left", serp_quota.get("plan_searches_left", 0))
@@ -568,12 +699,18 @@ if plan_clicked:
                 try:
                     research_text = cached_research
                     if needs_research:
-                        with st.spinner(f"Scouting {clean_dest}..."):
-                            research_out: RunOutput = researcher.run(
-                                f"Research {clean_dest} for travelers: top walkable neighborhoods, local highlights, "
-                                f"photo-worthy spots, great local food, hidden gems, and stays across budgets.",
-                                stream=False,
+                        with st.spinner(f"Locking onto {clean_dest} and scouting real spots..."):
+                            research_prompt = dedent(
+                                f"""\
+                                Destination input: {clean_dest}
+                                Group size: {num_people} people
+                                Extra clues from traveler: {personal_note.strip() or "None"}
+
+                                Resolve the exact City, State/Region, Country first, then run 3 searches
+                                using that full location name and return a clean factual summary.
+                                """
                             )
+                            research_out: RunOutput = researcher.run(research_prompt, stream=False)
                         research_err = get_run_error(research_out)
                         if research_err:
                             show_friendly_api_error(research_err)
@@ -582,20 +719,21 @@ if plan_clicked:
                         trip_cache.set_research(dest_key, research_text)
                         fetch_serpapi_quota.clear()
 
-                    with st.spinner("Tailoring your itinerary..."):
+                    with st.spinner("Reading between the lines and building your plan..."):
                         planner_prompt = dedent(
                             f"""\
-                            Destination: {clean_dest}
+                            Destination input: {clean_dest}
                             Duration: {num_days} days
+                            Group Size: {num_people} {"person (solo)" if num_people == 1 else "friends/travelers"}
                             Real Motive: {motive}
                             Pace: {pace}
-                            Budget: {budget}
+                            Budget Tier: {budget}
                             Personal Note: {personal_note.strip() or "None"}
 
-                            Research Notes:
+                            Verified Research Notes:
                             {(research_text or "")[:MAX_RESEARCH_CONTEXT_CHARS]}
 
-                            Build the itinerary now.
+                            Build the itinerary, per-person rough split, Honest Catch, and your 1 smart follow-up question now.
                             """
                         )
                         plan_out: RunOutput = planner.run(planner_prompt, stream=False)
@@ -604,8 +742,19 @@ if plan_clicked:
                     if plan_err:
                         show_friendly_api_error(plan_err)
                     else:
-                        itinerary_text = str(plan_out.content or "").strip()
-                        trip_cache.set_plan(plan_key, itinerary_text)
+                        itinerary_text, ai_question, ai_options = extract_ai_followup(
+                            str(plan_out.content or "")
+                        )
+                        final_options = ai_options if ai_options else DEFAULT_FOLLOWUP_OPTIONS
+
+                        trip_cache.set_plan(
+                            plan_key,
+                            {
+                                "itinerary": itinerary_text,
+                                "ai_question": ai_question,
+                                "ai_options": final_options,
+                            },
+                        )
 
                         badge = (
                             "♻️ Reused cached destination research (0 web searches used)"
@@ -614,15 +763,18 @@ if plan_clicked:
                         )
                         st.session_state.saved_trips[trip_id] = {
                             "id": trip_id,
-                            "label": f"{clean_dest} ({num_days}d · {motive})",
+                            "label": f"{clean_dest} ({num_days}d · {num_people}p)",
                             "destination": clean_dest,
                             "num_days": int(num_days),
+                            "num_people": int(num_people),
                             "motive": motive,
                             "pace": pace,
                             "budget": budget,
                             "note": personal_note.strip(),
                             "research_summary": (research_text or "")[:MAX_RESEARCH_CONTEXT_CHARS],
                             "itinerary": itinerary_text,
+                            "ai_question": ai_question,
+                            "ai_options": final_options,
                             "messages": [],
                             "cache_badge": badge,
                         }
@@ -637,7 +789,7 @@ if plan_clicked:
                     show_friendly_api_error(str(exc))
 
 
-# --- Active Trip Display + Smart Follow-Up Concierge (0 Web Searches) ---
+# --- Active Trip Display + Flipped Follow-Up Concierge (Inline, 0 Web Searches) ---
 active_trip = (
     st.session_state.saved_trips.get(st.session_state.active_trip_id)
     if st.session_state.active_trip_id
@@ -649,7 +801,10 @@ if active_trip:
 
     header_col, dl_col = st.columns([3, 1.3])
     with header_col:
-        st.subheader(f"{active_trip['destination']} · {active_trip['num_days']} Days")
+        people_label = (
+            "Solo" if active_trip["num_people"] == 1 else f"{active_trip['num_people']} friends"
+        )
+        st.subheader(f"{active_trip['destination']} · {active_trip['num_days']} Days ({people_label})")
         meta_line = f"{active_trip['motive']} · {active_trip['pace']} pace · {active_trip['budget']}"
         if active_trip.get("cache_badge"):
             meta_line += f"  \n{active_trip['cache_badge']}"
@@ -659,7 +814,10 @@ if active_trip:
             active_trip["itinerary"],
             destination=active_trip["destination"],
         )
-        safe_filename = re.sub(r"[^a-z0-9]+", "_", normalize_text(active_trip["destination"])).strip("_") or "travel"
+        safe_filename = (
+            re.sub(r"[^a-z0-9]+", "_", normalize_text(active_trip["destination"])).strip("_")
+            or "travel"
+        )
         st.download_button(
             label="📅 Download .ics",
             data=ics_bytes,
@@ -670,88 +828,67 @@ if active_trip:
 
     st.markdown(active_trip["itinerary"])
 
-    # --- Smart Follow-Up Concierge ---
+    # --- Flipped Follow-Up Concierge (Inline — never overlaps top form) ---
     st.divider()
-    st.markdown("#### 💬 Refine or ask anything")
-    st.caption("Uses your saved trip research — **0 web searches** used. Ask to swap a day and the calendar updates too.")
+    st.markdown("#### 💬 Quick Follow-Up")
+    st.caption("0 web searches used · Updates the plan, budget split, and `.ics` calendar in place.")
 
-    # Quick-tap suggestion chips
-    chip_col1, chip_col2, chip_col3 = st.columns(3)
-    quick_prompt: Optional[str] = None
-    with chip_col1:
-        if st.button("✨ More photo-worthy", use_container_width=True):
-            quick_prompt = "Make the spots and timing more aesthetic and photo-worthy (golden hour, best angles)."
-    with chip_col2:
-        if st.button("💸 Make it cheaper", use_container_width=True):
-            quick_prompt = "Adjust this itinerary to be more budget-friendly while keeping the same vibe."
-    with chip_col3:
-        if st.button("🗺️ More hidden gems", use_container_width=True):
-            quick_prompt = "Swap the most touristy stop for an underrated local hidden gem."
+    # Show the AI's 1 smart question + clickable answers
+    ai_q = active_trip.get("ai_question", "")
+    ai_opts = active_trip.get("ai_options") or DEFAULT_FOLLOWUP_OPTIONS
 
-    # Display conversation history for this trip
+    if ai_q:
+        st.info(f"**One quick read before we lock this in:** {ai_q}")
+
+    opt_cols = st.columns(len(ai_opts))
+    selected_option: Optional[str] = None
+    for idx, opt_label in enumerate(ai_opts):
+        with opt_cols[idx]:
+            if st.button(opt_label, key=f"ai_opt_{active_trip['id']}_{idx}", use_container_width=True):
+                selected_option = opt_label
+
+    # Conversation history for this trip
     for msg in active_trip["messages"]:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
 
-    typed_prompt = st.chat_input("e.g., Swap Day 2 afternoon for something indoors, or ask best sunset time...")
-    followup_prompt = quick_prompt or typed_prompt
+    # Inline follow-up input (stays cleanly inside this section)
+    with st.form(key=f"followup_form_{active_trip['id']}", clear_on_submit=True):
+        in_col, btn_col = st.columns([4.5, 1])
+        with in_col:
+            typed_prompt = st.text_input(
+                "Ask a follow-up",
+                placeholder="Swap a spot, change group size/budget split, or ask timing...",
+                label_visibility="collapsed",
+            )
+        with btn_col:
+            send_clicked = st.form_submit_button("Send", use_container_width=True)
 
-    if followup_prompt:
-        if not using_own_keys and st.session_state.session_followups_used >= SESSION_MAX_FOLLOWUPS:
-            st.warning(
-                f"You've reached the {SESSION_MAX_FOLLOWUPS} follow-up limit for this session. "
-                "Add your own API keys in the sidebar for unlimited tweaks."
+    if selected_option:
+        if ai_q:
+            prompt_to_send = (
+                f"In response to your question ('{ai_q}'), my answer is: {selected_option}. "
+                "Update the itinerary and per-person budget split accordingly."
             )
         else:
-            allowed, limit_msg = (
-                (True, "") if using_own_keys else cohere_tracker.can_run(ESTIMATED_PLANNER_CALLS)
-            )
-            if not allowed:
-                st.warning(limit_msg)
-            else:
-                _, _, concierge = build_agents(cohere_api_key, serp_api_key)
-                recent_history = active_trip["messages"][-4:]
-                history_text = "\n".join(
-                    f"{m['role'].capitalize()}: {m['content']}" for m in recent_history
-                )
-                concierge_prompt = dedent(
-                    f"""\
-                    Trip Context:
-                    - Destination: {active_trip['destination']} ({active_trip['num_days']} days)
-                    - Motive: {active_trip['motive']} | Pace: {active_trip['pace']} | Budget: {active_trip['budget']}
-                    - Personal Note: {active_trip['note'] or "None"}
-
-                    Current Itinerary:
-                    {active_trip['itinerary']}
-
-                    Cached Research Notes:
-                    {active_trip['research_summary']}
-
-                    Recent Chat:
-                    {history_text or "None"}
-
-                    User Follow-up:
-                    {followup_prompt}
-                    """
-                )
-                try:
-                    with st.spinner("Thinking..."):
-                        reply_out: RunOutput = concierge.run(concierge_prompt, stream=False)
-
-                    reply_err = get_run_error(reply_out)
-                    if reply_err:
-                        show_friendly_api_error(reply_err)
-                    else:
-                        chat_note, updated_plan = parse_concierge_reply(str(reply_out.content or ""))
-                        active_trip["messages"].append({"role": "user", "content": followup_prompt})
-                        active_trip["messages"].append({"role": "assistant", "content": chat_note})
-                        if updated_plan:
-                            active_trip["itinerary"] = updated_plan
-                            active_trip["cache_badge"] = "✏️ Customized via follow-up (calendar synced)"
-                        if not using_own_keys:
-                            st.session_state.session_followups_used += 1
-                            cohere_tracker.record_calls(ESTIMATED_PLANNER_CALLS)
-                        st.rerun()
-
-                except Exception as exc:
-                    show_friendly_api_error(str(exc))
+            prompt_to_send = selected_option
+        run_followup(
+            active_trip=active_trip,
+            followup_prompt=prompt_to_send,
+            display_user_msg=selected_option,
+            cohere_api_key=cohere_api_key,
+            serp_api_key=serp_api_key,
+            using_own_keys=using_own_keys,
+            cohere_tracker=cohere_tracker,
+        )
+    elif send_clicked and typed_prompt.strip():
+        clean_followup = typed_prompt.strip()
+        run_followup(
+            active_trip=active_trip,
+            followup_prompt=clean_followup,
+            display_user_msg=clean_followup,
+            cohere_api_key=cohere_api_key,
+            serp_api_key=serp_api_key,
+            using_own_keys=using_own_keys,
+            cohere_tracker=cohere_tracker,
+        )
