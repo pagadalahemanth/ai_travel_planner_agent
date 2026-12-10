@@ -15,40 +15,46 @@ This Streamlit app researches a destination with SerpAPI, asks Cohere Command to
 
 `re`, `datetime`, `textwrap`, and `os` are Python standard-library modules, so they do not belong in `requirements.txt`. `openai` was removed because the Cohere-backed app no longer imports it.
 
+### Install dependencies
+
+From the repository root (the directory containing `requirements.txt`), create and activate a virtual environment, then install the listed dependencies:
+
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+Use `-r` to tell pip to install the packages listed in `requirements.txt`. Running `pip install requirements.txt` tries to install a package literally named `requirements.txt`.
+
 ### Run the Cohere version locally
 
-1. Fork or clone the repository, then open this app's folder:
+1. Create a free Cohere trial API key at [Cohere API keys](https://dashboard.cohere.com/api-keys). Trial API calls are free but rate-limited and are not for production or commercial use.
+2. Create a SerpAPI account and get an API key. Its current free plan includes 250 searches per month.
+3. For automatic local setup, create `.streamlit/secrets.toml` in the repository root with your keys:
 
-   ```powershell
-   cd starter_ai_agents\ai_travel_agent
+   ```toml
+   COHERE_API_KEY = "your-cohere-key"
+   SERPAPI_API_KEY = "your-serpapi-key"
    ```
 
-2. Create and activate a virtual environment, then install dependencies:
-
-   ```powershell
-   py -m venv .venv
-   .venv\Scripts\Activate.ps1
-   python -m pip install -r requirements.txt
-   ```
-
-3. Create a free Cohere trial API key at [Cohere API keys](https://dashboard.cohere.com/api-keys). Trial API calls are free but rate-limited and are not for production or commercial use.
-4. Create a SerpAPI account and get an API key. Its current free plan includes 250 searches per month.
-5. Start the app and enter both keys in the password fields:
+   This file is excluded by `.gitignore`; do not commit real API keys. You can also leave it absent and enter keys in the app's sidebar.
+4. Start the app from the repository root:
 
    ```powershell
    streamlit run travel_agent.py
    ```
 
-The app also reads `COHERE_API_KEY` and `SERPAPI_API_KEY` from environment variables, which is useful for deployment. Never commit API keys to source control.
+The app reads keys from environment variables or `.streamlit/secrets.toml`. Environment variables are useful for deployment.
 
 ### Deploy for free with Streamlit Community Cloud
 
-1. Push your fork and these app changes to GitHub. Keep `requirements.txt` beside `travel_agent.py`.
+1. Push your fork and these app changes to GitHub. Keep `requirements.txt` beside `travel_agent.py` in the repository root.
 2. Sign in at [Streamlit Community Cloud](https://share.streamlit.io/) with GitHub and choose **Create app**.
 3. Select your repository and branch. Set the entrypoint to:
 
    ```text
-   starter_ai_agents/ai_travel_agent/travel_agent.py
+   travel_agent.py
    ```
 
 4. In **Advanced settings → Secrets**, add your keys as top-level TOML values:
