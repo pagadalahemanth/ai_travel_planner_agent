@@ -1,6 +1,20 @@
 ## AI Travel Agent
 
-This Streamlit app researches a destination with SerpAPI, asks Cohere Command to create a day-by-day itinerary, and can export it as an `.ics` calendar file.
+This Streamlit app researches a destination with SerpAPI, asks Cohere Command to create a day-by-day itinerary, checks daily driving routes, and can export the plan as an `.ics` calendar file.
+
+### Architecture
+
+`travel_agent.py` is the Streamlit entrypoint. Shared app logic is split into `planner_core/`:
+
+| Module | Responsibility |
+|---|---|
+| `config.py` | App settings, secret loading, and shared text helpers. |
+| `quota.py` | Cohere usage tracking, SerpAPI quota lookup, and in-process trip caches. |
+| `agents.py` | Researcher, Planner, and Concierge agents plus response parsers. |
+| `routing.py` | Stop geocoding, road-route checks, map rendering, and Google Maps links. |
+| `calendar_export.py` | iCalendar generation. |
+
+Routing uses public OpenStreetMap Nominatim and OSRM endpoints; no additional API key or package is required. Nominatim is rate-limited and requests are paced/cached. When OSRM is unavailable, the app labels its straight-line-based driving estimate as approximate; it does not present it as a measured road route. Google Maps buttons open a route link and do not call the paid Google Maps API.
 
 ### Requirements and alternatives
 
@@ -12,6 +26,8 @@ This Streamlit app researches a destination with SerpAPI, asks Cohere Command to
 | `google-search-results` | SerpAPI's Python client, used by Agno's `SerpApiTools` for web search. | Tavily, Brave Search, or Google Programmable Search are alternatives; choose based on coverage, API terms, and free quota. |
 | `icalendar` | Creates the `.ics` calendar download. | The `ics` package is a smaller alternative for basic calendar files; use `icalendar` for broad iCalendar support. |
 | `ollama` | Used only by the separate `local_travel_agent.py` example. | Other local model runtimes include llama.cpp and vLLM; use Ollama for a straightforward local setup. It requires the Ollama app/server and a downloaded model. |
+
+The map uses the `pandas` and PyDeck packages included among Streamlit's dependencies; `requirements.txt` does not need additional entries for this feature.
 
 `re`, `datetime`, `textwrap`, and `os` are Python standard-library modules, so they do not belong in `requirements.txt`. `openai` was removed because the Cohere-backed app no longer imports it.
 
