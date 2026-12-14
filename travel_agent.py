@@ -34,7 +34,7 @@ from planner_core.quota import (
     get_cohere_tracker,
     get_trip_cache,
 )
-from planner_core.routing import build_trip_route_data, render_route_section
+from planner_core.routing import build_trip_route_data, refresh_trip_routes, render_route_section
 
 
 def init_session_state() -> None:
@@ -54,6 +54,7 @@ def init_session_state() -> None:
         trip.setdefault("num_people", 1)
         trip.setdefault("route_data", None)
         trip.setdefault("route_stops", None)
+        trip.setdefault("route_warning", None)
         trip.setdefault("messages", [])
         trip.setdefault("ai_question", "")
         trip.setdefault("ai_options", DEFAULT_FOLLOWUP_OPTIONS)
@@ -198,7 +199,8 @@ def run_followup(
         Current Itinerary:
         {active_trip['itinerary']}
 
-        Current ordered route stops (JSON):
+        Current ordered route stops (JSON). Use this as the baseline and return the full revised
+        route stop list if you change the itinerary:
         {route_context}
 
         Cached Research Notes:
@@ -228,19 +230,29 @@ def run_followup(
 
             if updated_plan:
                 active_trip["itinerary"] = updated_plan
-                active_trip["cache_badge"] = "✏️ Customized via follow-up (map, route & calendar synced)"
                 st.session_state.just_updated_toast = True
-                if updated_routes:
-                    active_trip["route_stops"] = updated_routes
-                    active_trip["route_data"] = build_trip_route_data(
-                        updated_routes, active_trip["destination"]
+                route_stops, route_data, routes_refreshed = refresh_trip_routes(
+                    updated_routes,
+                    active_trip["destination"],
+                    active_trip.get("route_stops"),
+                    active_trip.get("route_data"),
+                )
+                active_trip["route_stops"] = route_stops
+                active_trip["route_data"] = route_data
+                if routes_refreshed:
+                    active_trip["route_warning"] = None
+                    active_trip["cache_badge"] = (
+                        "✏️ Customized via follow-up (map, route & calendar synced)"
                     )
                 else:
-                    active_trip["route_stops"] = None
-                    active_trip["route_data"] = None
+                    active_trip["route_warning"] = (
+                        "The updated plan did not include usable route stops. "
+                        "Showing the previous map and links; they may not match the revised itinerary."
+                    )
+                    active_trip["cache_badge"] = "✏️ Itinerary updated · previous route retained"
                     active_trip["messages"][-1]["content"] += (
-                        "\n\n⚠️ Updated route stops were not returned, so the map was cleared "
-                        "rather than showing outdated directions."
+                        "\n\n⚠️ Updated route stops were missing or empty. The previous map and "
+                        "links are retained, but may not match the revised itinerary."
                     )
                 get_trip_cache().set_plan(
                     make_plan_key(active_trip),
@@ -248,6 +260,7 @@ def run_followup(
                         "itinerary": active_trip["itinerary"],
                         "route_stops": active_trip["route_stops"],
                         "route_data": active_trip["route_data"],
+                        "route_warning": active_trip["route_warning"],
                         "ai_question": next_question,
                         "ai_options": next_options or DEFAULT_FOLLOWUP_OPTIONS,
                     },
@@ -351,6 +364,7 @@ def run_app() -> None:
                         "itinerary": cached_plan["itinerary"],
                         "route_stops": cached_plan.get("route_stops"),
                         "route_data": cached_plan.get("route_data"),
+                        "route_warning": cached_plan.get("route_warning"),
                         "ai_question": cached_plan.get("ai_question", ""),
                         "ai_options": cached_plan.get("ai_options", DEFAULT_FOLLOWUP_OPTIONS),
                         "messages": [],
@@ -445,6 +459,7 @@ def run_app() -> None:
                             "itinerary": itinerary,
                             "route_stops": route_stops,
                             "route_data": route_data,
+                            "route_warning": None,
                             "ai_question": ai_question,
                             "ai_options": final_options,
                         }
@@ -463,6 +478,7 @@ def run_app() -> None:
                             "itinerary": itinerary,
                             "route_stops": route_stops,
                             "route_data": route_data,
+                            "route_warning": None,
                             "ai_question": ai_question,
                             "ai_options": final_options,
                             "messages": [],
@@ -515,6 +531,8 @@ def run_app() -> None:
             )
 
         render_route_section(active_trip.get("route_data"))
+        if active_trip.get("route_warning"):
+            st.warning(active_trip["route_warning"])
         st.divider()
         st.markdown(active_trip["itinerary"])
         st.divider()
